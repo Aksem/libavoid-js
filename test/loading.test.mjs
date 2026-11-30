@@ -1,9 +1,15 @@
-// The loader contract of the published bundle: `AvoidLib.load(path?)` and
+// The loader contract of the published bundle: `AvoidLib.load(wasm?)` and
 // `AvoidLib.getInstance()`. Loading with the default path is covered by every
 // binding test; the classes and enums the module exposes are covered by
 // surface.test.mjs and enums.test.mjs.
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { IS_BROWSER } from "./helpers.mjs";
+
+// libavoid.wasm compiled once per file. A WebAssembly.Module is immutable, so
+// tests can share it.
+const test = it.extend({
+  wasmModule: [async ({}, use) => use(await WebAssembly.compile(await readWasm())), { scope: "file" }],
+});
 
 // Literal `new URL("...", import.meta.url)`: in the browser, Vite rewrites only
 // literal specifiers to URLs its dev server serves.
@@ -53,33 +59,73 @@ describe("AvoidLib", () => {
 
     const AvoidLib = await freshAvoidLib();
     await AvoidLib.load(await toLoadPath(new URL("../dist/libavoid.wasm", import.meta.url)));
-    const Avoid = AvoidLib.getInstance();
-    const router = new Avoid.Router(Avoid.RouterFlag.PolyLineRouting);
-    expect(router.addShape({ x: 0, y: 0, width: 2, height: 4 }).position()).toEqual(new Avoid.Point(1, 2));
-    router.delete();
+    expectRoutes(AvoidLib);
   });
 
-  it("load(path, { instantiateWasm }) instantiates the given WebAssembly.Module", async () => {
-    const wasmUrl = new URL("../dist/libavoid.wasm", import.meta.url);
-    const bytes = IS_BROWSER
-      ? await (await fetch(wasmUrl)).arrayBuffer()
-      : await (await import("node:fs/promises")).readFile(wasmUrl);
-    const wasmModule = await WebAssembly.compile(bytes);
-    const instantiateWasm = vi.fn((imports, receiveInstance) => {
-      WebAssembly.instantiate(wasmModule, imports).then((instance) => receiveInstance(instance, wasmModule));
-      return {};
-    });
-    const options = { instantiateWasm };
-
-    // The path does not exist: the load succeeds only if nothing is read from it.
+  it("load(url) accepts a URL object", async () => {
     const AvoidLib = await freshAvoidLib();
-    await AvoidLib.load(await toLoadPath(new URL("./does-not-exist/libavoid.wasm", import.meta.url)), options);
-    expect(instantiateWasm).toHaveBeenCalledOnce();
-    expect(Object.keys(options)).toEqual(["instantiateWasm"]);
+    await AvoidLib.load(new URL("../dist/libavoid.wasm", import.meta.url));
+    expectRoutes(AvoidLib);
+  });
 
-    const Avoid = AvoidLib.getInstance();
-    const router = new Avoid.Router(Avoid.RouterFlag.PolyLineRouting);
-    expect(router.addShape({ x: 0, y: 0, width: 2, height: 4 }).position()).toEqual(new Avoid.Point(1, 2));
-    router.delete();
+  // If load(module) fell back to the default loader, it would instantiate
+  // compiled bytes (WebAssembly.instantiate(bytes) in Node,
+  // instantiateStreaming in the browser) instead of the given module.
+  test("load(module) only instantiates the given WebAssembly.Module", async ({ wasmModule }) => {
+    const instantiate = vi.spyOn(WebAssembly, "instantiate");
+    onTestFinished(() => instantiate.mockRestore());
+    const AvoidLib = await freshAvoidLib();
+    await AvoidLib.load(wasmModule);
+    expect(instantiate).toHaveBeenCalledExactlyOnceWith(wasmModule, expect.any(Object));
+    expectRoutes(AvoidLib);
+  });
+
+  test("load(module) can be called with the same module for several instances", async ({ wasmModule }) => {
+    const first = await freshAvoidLib();
+    const second = await freshAvoidLib();
+    await first.load(wasmModule);
+    await second.load(wasmModule);
+    expect(second.getInstance()).not.toBe(first.getInstance());
+    expectRoutes(first);
+    expectRoutes(second);
+  });
+
+  test("load(module) rejects, and does not hang, if the module does not fit", async ({ wasmModule }) => {
+    // A valid module whose imports are not those of libavoid.wasm: it imports
+    // a global `env.zz`, which the glue does not provide.
+    const otherModule = await WebAssembly.compile(new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
+      0x02, 0x0b, 0x01, // import section, 11 bytes, 1 import
+      0x03, 0x65, 0x6e, 0x76, 0x02, 0x7a, 0x7a, // "env" "zz"
+      0x03, 0x7f, 0x00, // global, i32, immutable
+    ]));
+    const AvoidLib = await freshAvoidLib();
+    await expect(AvoidLib.load(otherModule)).rejects.toThrow(WebAssembly.LinkError);
+    expect(AvoidLib.avoidLib).toBeUndefined();
+
+    // The failure leaves AvoidLib unloaded, so the load can be retried.
+    await AvoidLib.load(wasmModule);
+    expectRoutes(AvoidLib);
+  });
+
+  it("load() rejects anything but a path, URL or WebAssembly.Module", async () => {
+    const AvoidLib = await freshAvoidLib();
+    await expect(AvoidLib.load(new Uint8Array(8))).rejects.toThrow(TypeError);
+    await expect(AvoidLib.load({ instantiateWasm() {} })).rejects.toThrow(TypeError);
+    expect(AvoidLib.avoidLib).toBeUndefined();
   });
 });
+
+async function readWasm() {
+  const url = new URL("../dist/libavoid.wasm", import.meta.url);
+  return IS_BROWSER
+    ? (await fetch(url)).arrayBuffer()
+    : (await import("node:fs/promises")).readFile(url);
+}
+
+function expectRoutes(AvoidLib) {
+  const Avoid = AvoidLib.getInstance();
+  const router = new Avoid.Router(Avoid.RouterFlag.PolyLineRouting);
+  expect(router.addShape({ x: 0, y: 0, width: 2, height: 4 }).position()).toEqual(new Avoid.Point(1, 2));
+  router.delete();
+}

@@ -616,10 +616,14 @@ export interface AvoidLibType {
   avoidLib: Avoid | undefined;
   /**
    * Loads and initialises the wasm module. Call once before getInstance().
-   * @param filePath URL or path of libavoid.wasm, if it is not served next to
-   *   the JS bundle.
+   *
+   * @param wasm `libavoid.wasm` as a path or URL to fetch, or as an already
+   *   compiled `WebAssembly.Module` to only instantiate. Omit it if the file is
+   *   served next to the JS bundle or your bundler emits it. A module must be
+   *   the `libavoid-js/libavoid.wasm` of the same libavoid-js version.
+   * @throws TypeError if `wasm` is none of these.
    */
-  load(filePath?: string): Promise<void>;
+  load(wasm?: string | URL | WebAssembly.Module): Promise<void>;
   /**
    * Returns the loaded module.
    *

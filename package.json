@@ -11,7 +11,8 @@
       "browser": "./dist/index.js",
       "node": "./dist/index-node.mjs",
       "default": "./dist/index.js"
-    }
+    },
+    "./libavoid.wasm": "./dist/libavoid.wasm"
   },
   "files": [
     "dist/"

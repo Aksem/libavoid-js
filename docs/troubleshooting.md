@@ -23,23 +23,35 @@ HTML error page or a file mangled by a dev server. Check in the Network tab of
 the browser that it is downloaded without errors and that its size is the same
 as that of the [libavoid.wasm file](https://github.com/Aksem/libavoid-js/blob/master/dist/libavoid.wasm).
 
-## WebAssembly may not be compiled at run time
+## WebAssembly may not be compiled
 
-Some runtimes do not allow compiling WebAssembly from bytes, and give you a
-precompiled `WebAssembly.Module` of `libavoid.wasm` instead, for example as
-the import of the `.wasm` file. Pass it to
-{@link AvoidLibType.load | AvoidLib.load()} with the Emscripten option
-{@link ModuleOptions.instantiateWasm | instantiateWasm}:
+{@link AvoidLibType.load | AvoidLib.load()} fails with
+`RuntimeError: Aborted(CompileError: WebAssembly.instantiate(): Wasm code generation disallowed by embedder)`
+or, in a browser, a `CompileError` that refers to the Content Security Policy.
+The environment does not allow compiling WebAssembly:
 
-```js
-await AvoidLib.load(undefined, {
-  instantiateWasm(imports, receiveInstance) {
-    WebAssembly.instantiate(wasmModule, imports)
-      .then((instance) => receiveInstance(instance, wasmModule));
-    return {};
-  },
-});
-```
+- **Content Security Policy:** add `'wasm-unsafe-eval'` to its `script-src`
+  directive. It allows compiling WebAssembly, not `eval()` of JavaScript.
+- **A runtime that does not allow compiling WebAssembly, but compiles the
+  `.wasm` files you import:** import `libavoid-js/libavoid.wasm` and pass the
+  `WebAssembly.Module` you get to `load()`, which then only instantiates it:
+
+  ```js
+  import wasmModule from "libavoid-js/libavoid.wasm";
+  import { AvoidLib } from "libavoid-js";
+
+  await AvoidLib.load(wasmModule);
+  ```
+
+  If TypeScript reports `Cannot find module 'libavoid-js/libavoid.wasm'` and
+  your runtime's types do not declare `.wasm` imports, declare them yourself:
+
+  ```ts
+  declare module "*.wasm" {
+    const module: WebAssembly.Module;
+    export default module;
+  }
+  ```
 
 ## `Avoid library should be initialized before using`
 

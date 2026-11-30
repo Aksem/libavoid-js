@@ -26,13 +26,8 @@ describe("libavoid typings", () => {
     expectTypeOf(AvoidLib.load).returns.toEqualTypeOf<Promise<void>>();
     expectTypeOf(AvoidLib.load).toBeCallableWith();
     expectTypeOf(AvoidLib.load).toBeCallableWith("/assets/libavoid.wasm");
-    expectTypeOf(AvoidLib.load).toBeCallableWith(undefined, {
-      instantiateWasm(imports, receiveInstance) {
-        expectTypeOf(imports).toEqualTypeOf<WebAssembly.Imports>();
-        expectTypeOf(receiveInstance).parameter(0).toEqualTypeOf<WebAssembly.Instance>();
-        return {};
-      },
-    });
+    expectTypeOf(AvoidLib.load).toBeCallableWith(new URL("https://example.com/libavoid.wasm"));
+    expectTypeOf(AvoidLib.load).toBeCallableWith({} as WebAssembly.Module);
     expectTypeOf(AvoidLib.getInstance()).toEqualTypeOf<Avoid>();
     expectTypeOf(AvoidLib.avoidLib).toEqualTypeOf<Avoid | undefined>();
   });
