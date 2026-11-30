@@ -3921,15 +3921,43 @@ function installPolygonUtilities(avoid) {
 }
 
 // src/common.js
+function moduleArgFor(wasm) {
+  if (wasm === void 0) {
+    return { moduleArg: {} };
+  }
+  if (typeof wasm === "string" || wasm instanceof URL) {
+    const path = typeof wasm === "string" ? wasm : wasm.href;
+    return {
+      moduleArg: {
+        locateFile: (file, prefix) => file.endsWith(".wasm") ? path : prefix + file
+      }
+    };
+  }
+  if (wasm instanceof WebAssembly.Module) {
+    let reject;
+    const failed = new Promise((_, rej) => {
+      reject = rej;
+    });
+    return {
+      failed,
+      moduleArg: {
+        instantiateWasm(imports, receiveInstance) {
+          WebAssembly.instantiate(wasm, imports).then((instance) => receiveInstance(instance, wasm)).catch(reject);
+          return {};
+        }
+      }
+    };
+  }
+  throw new TypeError("AvoidLib.load: wasm must be a path or URL string, a URL or a WebAssembly.Module");
+}
 var createAvoidLibObj = (initAvoid) => {
   return {
     avoidLib: void 0,
-    async load(filePath = void 0) {
+    async load(wasm = void 0) {
       if (!this.avoidLib) {
-        const moduleArg = filePath === void 0 ? {} : {
-          locateFile: (path, prefix) => path.endsWith(".wasm") ? filePath : prefix + path
-        };
-        const avoidLib = await initAvoid(moduleArg);
+        const { moduleArg, failed } = moduleArgFor(wasm);
+        const init = initAvoid(moduleArg);
+        const avoidLib = await (failed ? Promise.race([init, failed]) : init);
         installApi(avoidLib);
         this.avoidLib = avoidLib;
       } else {
