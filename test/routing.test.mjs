@@ -245,14 +245,6 @@ describe.each(BUILDS)("$name build: routing", (build) => {
       expect(() => router.deleteShape(shape)).toThrow(/Router\.deleteShape: shape was already deleted/);
     });
 
-    it("methods of a deleted shape throw instead of touching freed memory", ({ newRouter }) => {
-      const router = newRouter();
-      const shape = router.addShape(makeRect(0, 0, 10, 20).rect);
-      router.processTransaction();
-      shape.delete();
-      expect(() => shape.position()).toThrow(/ShapeRef\.position: the object was already deleted/);
-    });
-
     it("rejects a shape of another router", ({ newRouter }) => {
       const shape = newRouter().addShape(makeRect(0, 0, 10, 20).rect);
       expect(() => newRouter().deleteShape(shape)).toThrow(/Router\.deleteShape: shape belongs to a different Router/);
@@ -451,14 +443,6 @@ describe.each(BUILDS)("$name build: routing", (build) => {
       conn.delete();
       expect(() => conn.delete()).toThrow(/ConnRef\.delete: the object was already deleted/);
       expect(() => router.deleteConnector(conn)).toThrow(/Router\.deleteConnector: connector was already deleted/);
-    });
-
-    it("methods of a deleted connector throw instead of touching freed memory", ({ newRouter }) => {
-      const router = newRouter();
-      const conn = router.addConnector({ x: 0, y: 0 }, { x: 100, y: 30 });
-      router.processTransaction();
-      conn.delete();
-      expect(() => conn.displayRoute()).toThrow(/ConnRef\.displayRoute: the object was already deleted/);
     });
 
     it("rejects a connector of another router", ({ newRouter }) => {

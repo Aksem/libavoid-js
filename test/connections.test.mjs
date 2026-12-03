@@ -1,6 +1,6 @@
 // Connection pins, junctions, checkpoints, hate-crossings.
 import { describe, expect } from "vitest";
-import { BUILDS, INVALID_ADD_OPTIONS, MAX_PIN_CLASS_ID, bindingTest, makeRect, routeOf } from "./helpers.mjs";
+import { BUILDS, INVALID_ADD_OPTIONS, MAX_PIN_CLASS_ID, bindingTest, isOrthogonal, makeRect, routeOf } from "./helpers.mjs";
 
 describe.each(BUILDS)("$name build: pins, junctions, checkpoints", (build) => {
   const it = bindingTest(build);
@@ -158,11 +158,6 @@ describe.each(BUILDS)("$name build: pins, junctions, checkpoints", (build) => {
       expect(() => pin.delete()).toThrow(/ShapeConnectionPin\.delete: the object was already deleted/);
     });
 
-    it("methods of a deleted pin throw instead of touching freed memory", ({ newRouter }) => {
-      const pin = newRouter().addShape(makeRect(0, 0, 10, 20).rect).addPin({ classId: 1, x: 0.5, y: 0.5 });
-      pin.delete();
-      expect(() => pin.position()).toThrow(/ShapeConnectionPin\.position: the object was already deleted/);
-    });
   });
 
   describe("ShapeConnectionPin.clone", () => {
@@ -287,14 +282,6 @@ describe.each(BUILDS)("$name build: pins, junctions, checkpoints", (build) => {
       expect(() => router.deleteJunction(junction)).toThrow(/Router\.deleteJunction: junction was already deleted/);
     });
 
-    it("methods of a deleted junction throw instead of touching freed memory", ({ newRouter }) => {
-      const router = newRouter();
-      const junction = router.addJunction({ x: 5, y: 7 });
-      router.processTransaction();
-      junction.delete();
-      expect(() => junction.position()).toThrow(/JunctionRef\.position: the object was already deleted/);
-    });
-
     it("rejects a junction of another router", ({ newRouter }) => {
       const junction = newRouter().addJunction({ x: 5, y: 7 });
       expect(() => newRouter().deleteJunction(junction)).toThrow(
@@ -365,6 +352,41 @@ describe.each(BUILDS)("$name build: pins, junctions, checkpoints", (build) => {
       ];
       conn.setRoutingCheckpoints(checkpoints);
       expect(conn.routingCheckpoints()).toEqual(checkpoints);
+    });
+
+    // A swap of arrival and departure in both directions of the packing in
+    // bindings.cpp would survive the round trip, so check it through routing.
+    // With the two swapped, these routes enter the checkpoint from above
+    // (arrival Left) and leave it downwards (departure Right). Left and Right
+    // are enough to show a swap; which side Up and Down mean is libavoid's.
+    describe("arrival and departure reach libavoid unswapped", () => {
+      const cp = { x: 100, y: 100 };
+      const sideOf = ([x, y]) => (y < cp.y ? "Up" : y > cp.y ? "Down" : x < cp.x ? "Left" : "Right");
+      // The neighbours of the checkpoint along the route: [from, to].
+      const neighbours = (route) => {
+        for (let i = 0; i + 1 < route.length; i++) {
+          const [[x1, y1], [x2, y2]] = [route[i], route[i + 1]];
+          if (x2 === cp.x && y2 === cp.y) return [route[i], route[i + 2]];
+          const onVertical = x1 === cp.x && x2 === cp.x && Math.min(y1, y2) < cp.y && cp.y < Math.max(y1, y2);
+          const onHorizontal = y1 === cp.y && y2 === cp.y && Math.min(x1, x2) < cp.x && cp.x < Math.max(x1, x2);
+          if (onVertical || onHorizontal) return [route[i], route[i + 1]];
+        }
+        throw new Error(`the route ${JSON.stringify(route)} doesn't pass through the checkpoint`);
+      };
+
+      it.for([
+        ["arrival", "Left"],
+        ["departure", "Right"],
+      ])("%s %s", ([kind, side], { Avoid, newRouter }) => {
+        const router = newRouter(Avoid.RouterFlag.OrthogonalRouting);
+        const conn = router.addConnector({ x: 0, y: 0 }, { x: 200, y: 200 });
+        conn.setRoutingCheckpoints([{ ...cp, [kind]: Avoid.ConnDirFlag[`ConnDir${side}`] }]);
+        router.processTransaction();
+        const route = routeOf(conn);
+        expect(isOrthogonal(route)).toBe(true);
+        const [from, to] = neighbours(route);
+        expect(sideOf(kind === "arrival" ? from : to)).toBe(side);
+      });
     });
 
     it("arrival and departure default to ConnDirAll", ({ Avoid, newRouter }) => {

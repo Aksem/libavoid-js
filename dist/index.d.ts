@@ -85,6 +85,9 @@ export type ConnDirFlagEnum = NumberEnum<
 /**
  * Bitwise OR of ConnDirFlag values, e.g.
  * `Avoid.ConnDirFlag.ConnDirUp | Avoid.ConnDirFlag.ConnDirDown`.
+ * Directions are in screen coordinates, where y grows downward: `ConnDirUp`
+ * is the side with smaller y, `ConnDirDown` the side with larger y,
+ * `ConnDirLeft` smaller x, `ConnDirRight` larger x.
  */
 export type ConnDirFlags = number;
 
@@ -158,6 +161,26 @@ export interface RectConstructor {
   readonly prototype: Rect;
 }
 
+/**
+ * An error inside libavoid, as opposed to the TypeError and RangeError of
+ * argument checks. Not expected in normal use: please report it.
+ *
+ * The router it happened in can't be used any more: its methods, and those
+ * of the objects it owns, throw a LibavoidError with the original error as
+ * `cause`. delete() still works. Create a new router; other routers are
+ * not affected.
+ *
+ * @remarks libavoid: a C++ exception, caught at the boundary to JS. Its
+ * message starts with the C++ type, e.g. `std::runtime_error: ...`.
+ */
+export interface LibavoidError extends Error {
+  readonly name: "LibavoidError";
+}
+export interface LibavoidErrorConstructor {
+  new (message?: string, options?: ErrorOptions): LibavoidError;
+  readonly prototype: LibavoidError;
+}
+
 // ---------------------------------------------------------------------------
 // Handles to objects in the wasm module
 
@@ -215,6 +238,11 @@ export interface Router extends Handle {
    *
    * @returns False if there was nothing to do: no objects were added, moved
    *   or deleted and no settings were changed since the last call.
+   * @throws LibavoidError if libavoid failed; the router can't be used any
+   *   more (see LibavoidError). If a connector callback threw earlier in the
+   *   same call, that error is the `cause`.
+   * @throws The first error thrown by a connector callback, after all
+   *   callbacks have run. The router stays usable.
    */
   processTransaction(): boolean;
   /**
@@ -444,11 +472,14 @@ export interface JunctionEnd {
  */
 export type ConnEndLike = PointEnd | PinEnd | JunctionEnd;
 
-/** A point a route must pass through. */
+/**
+ * A point a route must pass through. `arrival` and `departure` name sides of
+ * the point, as `directions` does for pins (see ConnDirFlags).
+ */
 export interface CheckpointLike extends PointLike {
-  /** Directions in which the route may arrive at the point. Default ConnDirAll. */
+  /** Sides from which the route may arrive at the point. Default ConnDirAll. */
   readonly arrival?: ConnDirFlags;
-  /** Directions in which the route may leave the point. Default ConnDirAll. */
+  /** Sides to which the route may leave the point. Default ConnDirAll. */
   readonly departure?: ConnDirFlags;
 }
 /** A checkpoint as returned by `ConnRef.routingCheckpoints`, with defaults filled in. */
@@ -488,7 +519,9 @@ export interface ConnRef extends Handle {
   routingCheckpoints(): Checkpoint[];
   /**
    * Sets a function called each time processTransaction() re-routes this
-   * connector, e.g. to redraw it. Replaces the previous callback.
+   * connector, e.g. to redraw it. Replaces the previous callback. If it
+   * throws, the other callbacks still run and processTransaction() then
+   * throws the error.
    */
   setCallback(callback: ConnRefCallback): void;
   /**
@@ -582,6 +615,7 @@ export interface Avoid {
   ShapeConnectionPin: HandleConstructor<ShapeConnectionPin>;
   Point: PointConstructor;
   Rect: RectConstructor;
+  LibavoidError: LibavoidErrorConstructor;
   ConnDirFlag: ConnDirFlagEnum;
   ConnType: ConnTypeEnum;
   RouterFlag: RouterFlagEnum;

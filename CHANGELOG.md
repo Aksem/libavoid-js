@@ -5,6 +5,48 @@ group: Releases
 
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- **Built with adaptagrams 2.0.0** (was 1.0.9). `ConnDirUp` and
+  `ConnDirDown` in a checkpoint's `arrival` and `departure` were swapped in
+  libavoid; they now name the same sides as for pins: `ConnDirUp` is the side
+  with smaller y ([Aksem/adaptagrams#36](https://github.com/Aksem/adaptagrams/issues/36)).
+  If you passed the opposite flag to work around this, pass the intended one
+  now. Routes are otherwise unchanged.
+
+### Fixed
+
+- **Routing with orthogonal nudging is much faster again**
+  ([#51](https://github.com/Aksem/libavoid-js/issues/51)): the issue's scene
+  routes 10–20× faster than with 0.5.0, and 3–4× faster than with 0.4.5. Two
+  causes, both fixed:
+  - libavoid's VPSC solver used a C++ exception as control flow, thrown and
+    caught many thousands of times per transaction in larger diagrams.
+    adaptagrams 2.0.0 no longer throws there.
+  - The 0.5.0 build had Emscripten's `ASSERTIONS` on, and with them every C++
+    exception created a JS exception with a stack trace. The release build no
+    longer has `ASSERTIONS`, which also makes the wasm 60 KB smaller and the
+    JS glue about half its size.
+- **"Unsatisfied constraint" errors of orthogonal nudging have a readable
+  message.** libavoid threw it as a pointer to freed memory; adaptagrams
+  2.0.0 throws a `std::runtime_error`, which reaches you as a `LibavoidError`
+  (see below).
+- **An error thrown by a connector callback no longer aborts the module.**
+  The other callbacks still run, `processTransaction()` then throws the first
+  error, and the router stays usable. Before, the whole module was aborted
+  and every later call failed with "program has already aborted".
+
+### Added
+
+- `Avoid.LibavoidError`: an error inside libavoid (a C++ exception) in
+  `processTransaction()` is thrown as a `LibavoidError` with the C++ message,
+  instead of aborting the module. The router that failed can't be used any
+  more (its methods throw a `LibavoidError`), but deleting it works, and
+  other and new routers keep working. See
+  [Troubleshooting](docs/troubleshooting.md).
+
 ## 0.5.0 (2026-11-26)
 
 0.5 is a rewrite of the bindings: embind instead of WebIDL, emsdk 7.0.0, and a

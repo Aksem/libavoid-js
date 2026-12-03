@@ -81,6 +81,23 @@ name such as `Avoid.ConnType.Orthogonal` is `undefined` and throws a
 `TypeError`; a number that is not a value of the enum throws a `RangeError`.
 The `@throws` sections of the API reference list the errors of each method.
 
+## `LibavoidError` from `processTransaction()` or another method
+
+libavoid itself failed while routing. This is a bug, in libavoid or in
+libavoid-js: please [report it](https://github.com/Aksem/libavoid-js/issues)
+with the message and, if you can, the changes that lead to it.
+
+The router that failed can't be used any more. Its methods and those of its
+shapes, junctions, connectors and pins throw a `LibavoidError` that says so,
+with the original error as `cause`. Delete it and create a new `Router`;
+other routers keep working.
+
+## An error from a connector callback
+
+An error thrown by a callback given to `ConnRef.setCallback` doesn't stop
+routing: the other callbacks still run, and `processTransaction()` throws the
+first error afterwards. The router stays usable.
+
 ## Still stuck?
 
 Ask in [GitHub Issues](https://github.com/Aksem/libavoid-js/issues).

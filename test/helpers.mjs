@@ -58,6 +58,52 @@ export function bindingTest(build) {
   });
 }
 
+// The methods guardUse in src/api.js leaves unwrapped. Kept apart from its
+// skip list on purpose: a method added there must fail the tests that use
+// publicMethods until it is added here too.
+const UNGUARDED = new Set(["constructor", "delete", "isDeleted", "isAliasOf", "clone", "deleteLater"]);
+
+/**
+ * Names of the public methods of `handle`, own and inherited: every method
+ * that must throw on a deleted handle or one of a failed router.
+ */
+export function publicMethods(handle) {
+  const names = new Set();
+  for (let proto = Object.getPrototypeOf(handle); proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      const { value, get, set } = Object.getOwnPropertyDescriptor(proto, name);
+      if (get || set) throw new Error(`publicMethods: ${name} is an accessor, guardUse does not wrap those`);
+      if (typeof value === "function" && !name.startsWith("_") && !UNGUARDED.has(name)) names.add(name);
+    }
+  }
+  return [...names];
+}
+
+/**
+ * Calls every public method of each `[className, handle]` without arguments
+ * and returns `[className.method, error]` pairs (`error` undefined if none was
+ * thrown). The guards run before argument checks, so no arguments are needed.
+ * Throws if a handle has no public methods: a broken enumeration would
+ * otherwise let the calling test pass without checking anything.
+ */
+export function callEveryMethod(handles) {
+  const results = [];
+  for (const [className, handle] of handles) {
+    const methods = publicMethods(handle);
+    if (methods.length === 0) throw new Error(`callEveryMethod: found no public methods of ${className}`);
+    for (const method of methods) {
+      let error;
+      try {
+        handle[method]();
+      } catch (e) {
+        error = e;
+      }
+      results.push([`${className}.${method}`, error]);
+    }
+  }
+  return results;
+}
+
 /** Converts Point[] (e.g. a route or polygon) into a plain array of [x, y]. */
 export function toPoints(points) {
   return points.map((p) => [p.x, p.y]);

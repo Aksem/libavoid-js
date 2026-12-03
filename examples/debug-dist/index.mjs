@@ -1472,6 +1472,17 @@ Originally allocated`);
         return ret;
       };
     },
+    "ftf": function anonymous(humanName, throwBindingError2, invoker, fn, runDestructors2, fromRetWire, toClassParamWire, checkArgCount2, minArgs, maxArgs) {
+      if (arguments.length !== 10) {
+        throw new Error(humanName + "Expected 10 closure arguments " + arguments.length + " given.");
+      }
+      return function() {
+        checkArgCount2(arguments.length, minArgs, maxArgs, humanName, throwBindingError2);
+        var rv = invoker(fn);
+        var ret = fromRetWire(rv);
+        return ret;
+      };
+    },
     // class Router
     // constructors
     // methods
@@ -3434,19 +3445,28 @@ var ENUM_PARAMETERS = [
   ["Router", "setRoutingOption", "RoutingOption"],
   ["ConnRef", "setRoutingType", "ConnType"]
 ];
+var LibavoidError = class extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = "LibavoidError";
+  }
+};
 function installApi(avoid) {
   if (!avoid.Router) return;
   avoid.Point = Point;
   avoid.Rect = Rect;
+  avoid.LibavoidError = LibavoidError;
   installEnumArgumentChecks(avoid);
   const ownership = createOwnership();
-  installRouter(avoid, ownership);
-  installObstacles(avoid, ownership);
-  installConnRef(avoid, ownership);
-  installPin(avoid, ownership);
+  const failures = createFailures(ownership);
+  const transactions = createTransactions();
+  installRouter(avoid, ownership, failures, transactions);
+  installObstacles(avoid, ownership, failures);
+  installConnRef(avoid, ownership, failures, transactions);
+  installPin(avoid, ownership, failures);
   installPolygonUtilities(avoid);
-  for (const name of ["Obstacle", "ShapeRef", "JunctionRef", "ConnRef", "ShapeConnectionPin"]) {
-    guardDeletedUse(avoid[name].prototype, name, ownership);
+  for (const name of ["Router", "Obstacle", "ShapeRef", "JunctionRef", "ConnRef", "ShapeConnectionPin"]) {
+    guardUse(avoid[name].prototype, name, ownership, failures);
   }
 }
 function createOwnership() {
@@ -3464,6 +3484,12 @@ function createOwnership() {
     ownerOf(handle) {
       return owners.get(handle);
     },
+    /** The router a live handle belongs to (the handle itself for a router). */
+    routerOf(handle) {
+      let root = handle;
+      for (let owner; (owner = owners.get(root)) !== void 0; ) root = owner;
+      return root;
+    },
     isRemoved(handle) {
       return removed.has(handle);
     },
@@ -3479,7 +3505,7 @@ function createOwnership() {
     }
   };
 }
-function guardDeletedUse(proto, className, ownership) {
+function guardUse(proto, className, ownership, failures) {
   const skip = /* @__PURE__ */ new Set(["constructor", "delete", "isDeleted", "isAliasOf", "clone", "deleteLater"]);
   for (const name of Object.getOwnPropertyNames(proto)) {
     if (skip.has(name) || name.startsWith("_")) continue;
@@ -3488,6 +3514,13 @@ function guardDeletedUse(proto, className, ownership) {
     proto[name] = function(...args) {
       if (ownership.isRemoved(this)) {
         throw new Error(`${this.constructor?.name || className}.${name}: the object was already deleted`);
+      }
+      const failure = failures.failureOf(this);
+      if (failure) {
+        throw new LibavoidError(
+          `${this.constructor?.name || className}.${name}: the router failed earlier, delete it and create a new Router (${failure.message})`,
+          { cause: failure }
+        );
       }
       return fn.apply(this, args);
     };
@@ -3511,6 +3544,52 @@ function notCloneable(className) {
   return function() {
     throw new TypeError(`${className}.clone: not supported, the object is owned by its router`);
   };
+}
+function createFailures(ownership) {
+  const failed = /* @__PURE__ */ new WeakMap();
+  let live = 0;
+  return {
+    fail(router, error) {
+      if (!failed.has(router)) live++;
+      failed.set(router, error);
+    },
+    /** Forgets a failed router when it is deleted, to restore the fast path. */
+    release(router) {
+      if (failed.delete(router)) live--;
+    },
+    /** The error of the failed router that `handle` is or belongs to, if any. */
+    failureOf(handle) {
+      return live === 0 ? void 0 : failed.get(ownership.routerOf(handle));
+    },
+    has(handle) {
+      return this.failureOf(handle) !== void 0;
+    }
+  };
+}
+function createTransactions() {
+  let current;
+  return {
+    run(fn) {
+      const outer = current;
+      const transaction = current = { error: void 0, failed: false };
+      try {
+        return { result: fn(), transaction };
+      } finally {
+        current = outer;
+      }
+    },
+    callbackFailed(error) {
+      if (current) {
+        if (!current.failed) Object.assign(current, { failed: true, error });
+      } else {
+        reportCallbackError(error);
+      }
+    }
+  };
+}
+function reportCallbackError(error) {
+  if (typeof globalThis.reportError === "function") globalThis.reportError(error);
+  else console.error("libavoid-js: a connector callback threw outside processTransaction:", error);
 }
 function describeValue(value) {
   if (value === null) return "null";
@@ -3595,12 +3674,12 @@ function installEnumArgumentChecks(avoid) {
     return setRoutingParameter.call(this, parameter, value);
   };
 }
-function installRouter(avoid, ownership) {
+function installRouter(avoid, ownership, failures, transactions) {
   const { Router, ShapeRef, JunctionRef, ConnRef } = avoid;
   const proto = Router.prototype;
   const raw = {
     delete: proto.delete,
-    processTransaction: proto.processTransaction,
+    isDeleted: proto.isDeleted,
     deleteShape: proto.deleteShape,
     deleteJunction: proto.deleteJunction,
     deleteConnector: proto.deleteConnector
@@ -3617,6 +3696,13 @@ function installRouter(avoid, ownership) {
     pending.add(handle);
     return handle;
   };
+  const requireNotPending = (router, handle, name, context) => {
+    if (pendingAdds.get(router)?.has(handle)) {
+      throw new Error(
+        `${context}: the ${name} was added in the current transaction; call processTransaction() before deleting it`
+      );
+    }
+  };
   const pointCounts = /* @__PURE__ */ new WeakMap();
   const requirePointCount = (shape, count, context) => {
     const expected = pointCounts.get(shape);
@@ -3626,18 +3712,20 @@ function installRouter(avoid, ownership) {
       );
     }
   };
-  const requireNotPending = (router, handle, name, context) => {
-    if (pendingAdds.get(router)?.has(handle)) {
-      throw new Error(
-        `${context}: the ${name} was added in the current transaction; call processTransaction() before deleting it`
-      );
-    }
-  };
   Object.assign(proto, {
     processTransaction() {
-      const changed = raw.processTransaction.call(this);
+      const { result, transaction } = transactions.run(() => this._processTransaction());
       pendingAdds.delete(this);
-      return changed;
+      if (result < 0) {
+        const error = new LibavoidError(
+          `Router.processTransaction: libavoid failed: ${avoid._takeError()}` + (transaction.failed ? " (a connector callback had thrown before, see cause)" : ""),
+          transaction.failed ? { cause: transaction.error } : void 0
+        );
+        failures.fail(this, error);
+        throw error;
+      }
+      if (transaction.failed) throw transaction.error;
+      return result === 1;
     },
     addShape(shape, options) {
       const context = "Router.addShape";
@@ -3705,7 +3793,16 @@ function installRouter(avoid, ownership) {
     }
   });
   function deleteRouter() {
-    if (!this.isDeleted()) {
+    if (ownership.isRemoved(this) && !raw.isDeleted.call(this)) {
+      throw new Error("Router.delete: the object was already deleted");
+    }
+    if (failures.has(this)) {
+      ownership.remove(this);
+      pendingAdds.delete(this);
+      failures.release(this);
+      return;
+    }
+    if (!raw.isDeleted.call(this)) {
       ownership.remove(this);
       pendingAdds.delete(this);
     }
@@ -3713,6 +3810,9 @@ function installRouter(avoid, ownership) {
   }
   proto.delete = deleteRouter;
   proto[Symbol.dispose] = deleteRouter;
+  proto.isDeleted = function() {
+    return ownership.isRemoved(this) || raw.isDeleted.call(this);
+  };
 }
 function connEndOf(avoid, ownership, router, end, name, context) {
   const { ShapeRef, JunctionRef } = avoid;
@@ -3741,7 +3841,7 @@ function connEndOf(avoid, ownership, router, end, name, context) {
   }
   throw new TypeError(`${context}: ${name} must be {x, y}, {shape, pin} or {junction}`);
 }
-function installObstacles(avoid, ownership) {
+function installObstacles(avoid, ownership, failures) {
   const { Obstacle, ShapeRef, JunctionRef } = avoid;
   Object.assign(Obstacle.prototype, {
     polygon() {
@@ -3789,14 +3889,18 @@ function installObstacles(avoid, ownership) {
       return new Point(x, y);
     }
   });
-  installRouterOwnedDelete(ShapeRef, "deleteShape", ownership);
-  installRouterOwnedDelete(JunctionRef, "deleteJunction", ownership);
+  installRouterOwnedDelete(ShapeRef, "deleteShape", ownership, failures);
+  installRouterOwnedDelete(JunctionRef, "deleteJunction", ownership, failures);
 }
-function installRouterOwnedDelete(Cls, routerMethod, ownership) {
+function installRouterOwnedDelete(Cls, routerMethod, ownership, failures) {
   const className = Cls.name;
   function remove() {
     if (ownership.isRemoved(this)) {
       throw new Error(`${className}.delete: the object was already deleted`);
+    }
+    if (failures.has(this)) {
+      ownership.remove(this);
+      return;
     }
     ownership.ownerOf(this)[routerMethod](this);
   }
@@ -3809,7 +3913,7 @@ function installRouterOwnedDelete(Cls, routerMethod, ownership) {
     clone: notCloneable(className)
   });
 }
-function installConnRef(avoid, ownership) {
+function installConnRef(avoid, ownership, failures, transactions) {
   const { ConnRef } = avoid;
   const context = (method) => `ConnRef.${method}`;
   Object.assign(ConnRef.prototype, {
@@ -3853,12 +3957,18 @@ function installConnRef(avoid, ownership) {
       if (typeof callback !== "function") {
         throw new TypeError(`${context("setCallback")}: callback must be a function, got ${describeValue(callback)}`);
       }
-      this._setCallback(() => callback(this));
+      this._setCallback(() => {
+        try {
+          callback(this);
+        } catch (error) {
+          transactions.callbackFailed(error);
+        }
+      });
     }
   });
-  installRouterOwnedDelete(ConnRef, "deleteConnector", ownership);
+  installRouterOwnedDelete(ConnRef, "deleteConnector", ownership, failures);
 }
-function installPin(avoid, ownership) {
+function installPin(avoid, ownership, failures) {
   const { ShapeConnectionPin } = avoid;
   const proto = ShapeConnectionPin.prototype;
   const rawDelete = proto.delete;
@@ -3868,7 +3978,7 @@ function installPin(avoid, ownership) {
     if (ownership.isRemoved(this)) {
       throw new Error("ShapeConnectionPin.delete: the object was already deleted");
     }
-    rawDelete.call(this);
+    if (!failures.has(this)) rawDelete.call(this);
     ownership.remove(this);
   }
   Object.assign(proto, {

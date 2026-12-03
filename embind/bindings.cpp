@@ -12,11 +12,20 @@
 //  - Objects created through the router (shapes, junctions, connectors, pins)
 //    are owned by it and returned as raw pointers. src/api.js tracks which
 //    handle owns which, and redirects .delete() through the owner.
+//  - A C++ exception must not reach JS: the module is built with
+//    ABORT_ON_WASM_EXCEPTIONS, so it would abort the whole module. Bindings
+//    that can throw run under guarded(), which returns -1 instead, and
+//    src/api.js turns that into a LibavoidError (see _takeError).
 #include <libavoid/libavoid.h>
 
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
 
+#include <cctype>
+#include <cxxabi.h>
+#include <stdexcept>
+#include <string>
+#include <typeinfo>
 #include <vector>
 
 using namespace emscripten;
@@ -56,6 +65,94 @@ void setEnd(Avoid::ConnRef& conn, bool isSource, const Avoid::ConnEnd& end) {
     } else {
         conn.setDestEndpoint(end);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Errors at the boundary to JS
+
+// The message of the last exception caught by guarded(), until _takeError()
+// takes it. The module is single-threaded.
+std::string lastError;
+
+// Readable name of a type from its mangled (Itanium ABI) name, enough for
+// exception classes: "St13runtime_error" and "NSt3__213runtime_errorE" become
+// "std::runtime_error". Other names (templates, local classes, ...) are
+// returned as they are. abi::__cxa_demangle would add ~55 KB to the wasm.
+std::string readableTypeName(const std::string& mangled) {
+    if (mangled == "PKc" || mangled == "Pc") {
+        return "const char*";
+    }
+    std::string name;
+    const auto append = [&name](const std::string& part) {
+        name += name.empty() ? part : "::" + part;
+    };
+    const bool nested = mangled.compare(0, 1, "N") == 0;
+    size_t i = nested ? 1 : 0;
+    if (mangled.compare(i, 2, "St") == 0) {
+        append("std");
+        i += 2;
+    }
+    while (i < mangled.size() && std::isdigit(static_cast<unsigned char>(mangled[i]))) {
+        size_t length = 0;
+        while (i < mangled.size() && std::isdigit(static_cast<unsigned char>(mangled[i]))) {
+            length = length * 10 + (mangled[i++] - '0');
+        }
+        if (length > mangled.size() - i) {
+            return mangled;
+        }
+        const std::string part = mangled.substr(i, length);
+        i += length;
+        if (part != "__2") {  // libc++'s inline namespace std::__2
+            append(part);
+        }
+    }
+    if (nested && i < mangled.size() && mangled[i] == 'E') {
+        ++i;
+    }
+    return i == mangled.size() && !name.empty() ? name : mangled;
+}
+
+// Type of the exception being handled, e.g. "std::runtime_error".
+std::string currentExceptionType() {
+    const std::type_info* type = abi::__cxa_current_exception_type();
+    return type != nullptr ? readableTypeName(type->name()) : "unknown exception";
+}
+
+// Runs `fn` (returning a non-negative int) and catches any C++ exception: it
+// then stores "<type>: <message>" in lastError and returns -1. The exception
+// must not be rethrown to JS (see the top of this file). JS exceptions, e.g.
+// from a connector callback, are not C++ exceptions and pass through: src/api.js
+// catches those before they reach wasm.
+template <typename Fn>
+int guarded(Fn&& fn) {
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        lastError = currentExceptionType() + ": " + e.what();
+    } catch (...) {
+        lastError = currentExceptionType();
+    }
+    return -1;
+}
+
+std::string takeError() {
+    std::string error;
+    error.swap(lastError);
+    return error;
+}
+
+// Test hook for the error path of guarded(): no known scene makes libavoid
+// throw. Not part of the API.
+int throwForTest(int kind) {
+    struct NotAnException {};
+    return guarded([kind]() -> int {
+        switch (kind) {
+            case 0: throw std::runtime_error("thrown for a test");
+            case 1: throw "thrown for a test";
+            case 2: throw NotAnException();
+            default: return 0;
+        }
+    });
 }
 
 void setCallback(Avoid::ConnRef& conn, val jsCallback) {
@@ -132,9 +229,18 @@ EMSCRIPTEN_BINDINGS(libavoid) {
     // -----------------------------------------------------------------------
     // Router
 
+    // -----------------------------------------------------------------------
+    // Errors (see guarded())
+
+    function("_takeError", &takeError);
+    function("_throwForTest", &throwForTest);
+
     class_<Avoid::Router>("Router")
         .constructor<unsigned int>()
-        .function("processTransaction", &Avoid::Router::processTransaction)
+        // 1 if something changed, 0 if not, -1 if libavoid threw (see guarded()).
+        .function("_processTransaction", optional_override([](Avoid::Router& router) {
+            return guarded([&router] { return router.processTransaction() ? 1 : 0; });
+        }))
         .function("printInfo", &Avoid::Router::printInfo)
         .function("setRoutingParameter", &Avoid::Router::setRoutingParameter)
         .function("setRoutingOption", &Avoid::Router::setRoutingOption)
