@@ -11,6 +11,7 @@ import {
   type ConnRef,
   type ConnTypeValue,
   type JunctionRef,
+  type LibavoidError,
   type Obstacle,
   type Point,
   type Rect,
@@ -193,6 +194,15 @@ describe("libavoid typings", () => {
     const { ConnDirUp, ConnDirDown } = Avoid.ConnDirFlag;
     const pin = shape.addPin({ classId: 1, x: 0.5, y: 1, directions: ConnDirUp | ConnDirDown });
     expectTypeOf(pin.directions()).toBeNumber();
+  });
+
+  it("LibavoidError is an Error class on the module", () => {
+    const error: unknown = new Error();
+    if (error instanceof Avoid.LibavoidError) {
+      expectTypeOf(error).toEqualTypeOf<LibavoidError>();
+      expectTypeOf(error).toMatchTypeOf<Error>();
+      expectTypeOf(error.name).toEqualTypeOf<"LibavoidError">();
+    }
   });
 
   it("instanceof works on the module's classes", () => {

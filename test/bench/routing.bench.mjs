@@ -2,6 +2,11 @@
 //
 // Run with `npm run bench` (or `npx vitest bench --project "node (bench)"`).
 // Vitest picks up *.bench.mjs files only in bench mode; `npm test` ignores them.
+//
+// Times in the comments below are from one developer machine (dist build,
+// Node 22, adaptagrams 2.0.0), to give a feeling for the cost and explain the
+// iteration budgets. They are not reference values: compare results only with
+// runs on the same machine, e.g. before and after a change.
 import { beforeAll, test } from "vitest";
 import { BUILDS, loadAvoid } from "../helpers.mjs";
 
@@ -42,9 +47,9 @@ beforeAll(async () => {
   Avoid = await loadAvoid(dist);
 });
 
-// processTransaction() cost grows steeply with the scene (dist build, Node 22):
-// ~60 ms for 100 connectors, ~1.6 s for 225 and ~39 s for the full
-// examples/benchmark2.js scene (450), so iteration budgets are kept small.
+// processTransaction() cost grows steeply with the scene: ~30 ms for 100
+// connectors, ~285 ms for 225 and ~5.8 s for the full examples/benchmark2.js
+// scene (450), so iteration budgets are kept small.
 const CASES = [
   { shapes: 10, connsPerPair: 1, iterations: 10, warmupIterations: 2 },
   { shapes: 15, connsPerPair: 1, iterations: 5, warmupIterations: 1 },

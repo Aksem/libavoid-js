@@ -1985,6 +1985,16 @@ var ret = fromRetWire(rv);
 return ret;
 }
 
+},'ftf': function anonymous(humanName,throwBindingError,invoker,fn,runDestructors,fromRetWire,toClassParamWire,checkArgCount,minArgs,maxArgs
+) {
+if (arguments.length !== 10){ throw new Error(humanName + "Expected 10 closure arguments " + arguments.length + " given."); }
+return function () {
+checkArgCount(arguments.length, minArgs, maxArgs, humanName, throwBindingError);
+var rv = invoker(fn);
+var ret = fromRetWire(rv);
+return ret;
+}
+
 },// class Router
 // constructors
 // methods

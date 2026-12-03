@@ -10,9 +10,10 @@
 //  - converts geometry to and from Point / Rect / plain arrays;
 //  - tracks ownership: the router owns shapes, junctions and connectors, and
 //    shapes/junctions own their pins. `.delete()` / `Symbol.dispose` remove an
-//    object through its owner, and using a removed object throws instead of
-//    touching freed memory.
-// See docs/dev/js-native-api-plan.md.
+//    object through its router (pins directly), and using a removed object
+//    throws instead of touching freed memory;
+//  - turns failures into JS errors without aborting the module (see
+//    createFailures, createTransactions).
 import { Point, Rect, coordsFromPoints, finite, pointsFromCoords, rectFromBox } from "./geometry.js";
 
 const CONN_DIR_ALL = 15;
@@ -30,6 +31,19 @@ const ENUM_PARAMETERS = [
 ];
 
 /**
+ * An error inside libavoid (a C++ exception), as opposed to the errors thrown
+ * by argument and state checks. The router it happened in is unusable
+ * afterwards: its methods, and those of the objects it owns, throw a
+ * LibavoidError whose `cause` is the original one.
+ */
+export class LibavoidError extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = "LibavoidError";
+  }
+}
+
+/**
  * Installs the public API on an initialised module. Stub modules without the
  * bound classes (in tests) are left unchanged.
  */
@@ -37,15 +51,18 @@ export function installApi(avoid) {
   if (!avoid.Router) return;
   avoid.Point = Point;
   avoid.Rect = Rect;
+  avoid.LibavoidError = LibavoidError;
   installEnumArgumentChecks(avoid);
   const ownership = createOwnership();
-  installRouter(avoid, ownership);
-  installObstacles(avoid, ownership);
-  installConnRef(avoid, ownership);
-  installPin(avoid, ownership);
+  const failures = createFailures(ownership);
+  const transactions = createTransactions();
+  installRouter(avoid, ownership, failures, transactions);
+  installObstacles(avoid, ownership, failures);
+  installConnRef(avoid, ownership, failures, transactions);
+  installPin(avoid, ownership, failures);
   installPolygonUtilities(avoid);
-  for (const name of ["Obstacle", "ShapeRef", "JunctionRef", "ConnRef", "ShapeConnectionPin"]) {
-    guardDeletedUse(avoid[name].prototype, name, ownership);
+  for (const name of ["Router", "Obstacle", "ShapeRef", "JunctionRef", "ConnRef", "ShapeConnectionPin"]) {
+    guardUse(avoid[name].prototype, name, ownership, failures);
   }
 }
 
@@ -67,6 +84,12 @@ function createOwnership() {
     ownerOf(handle) {
       return owners.get(handle);
     },
+    /** The router a live handle belongs to (the handle itself for a router). */
+    routerOf(handle) {
+      let root = handle;
+      for (let owner; (owner = owners.get(root)) !== undefined; ) root = owner;
+      return root;
+    },
     isRemoved(handle) {
       return removed.has(handle);
     },
@@ -84,10 +107,12 @@ function createOwnership() {
 }
 
 /**
- * Wraps the public methods of `proto` so that calling them on a removed
- * handle throws (like embind does for deleted JS-owned objects).
+ * Wraps the public methods of `proto` to throw when called on a removed
+ * handle (as embind does for deleted objects) or on a handle of a failed
+ * router. Hot path: keep the success path free of allocations.
  */
-function guardDeletedUse(proto, className, ownership) {
+function guardUse(proto, className, ownership, failures) {
+  // delete/isDeleted handle removed handles themselves; clone throws anyway.
   const skip = new Set(["constructor", "delete", "isDeleted", "isAliasOf", "clone", "deleteLater"]);
   for (const name of Object.getOwnPropertyNames(proto)) {
     if (skip.has(name) || name.startsWith("_")) continue;
@@ -96,6 +121,13 @@ function guardDeletedUse(proto, className, ownership) {
     proto[name] = function (...args) {
       if (ownership.isRemoved(this)) {
         throw new Error(`${this.constructor?.name || className}.${name}: the object was already deleted`);
+      }
+      const failure = failures.failureOf(this);
+      if (failure) {
+        throw new LibavoidError(
+          `${this.constructor?.name || className}.${name}: the router failed earlier, delete it and create a new Router (${failure.message})`,
+          { cause: failure },
+        );
       }
       return fn.apply(this, args);
     };
@@ -123,6 +155,78 @@ function notCloneable(className) {
   return function () {
     throw new TypeError(`${className}.clone: not supported, the object is owned by its router`);
   };
+}
+
+// ---------------------------------------------------------------------------
+// Failures
+
+/**
+ * Routers in which libavoid threw (see LibavoidError). Their state may be
+ * inconsistent (an action list processed halfway, routes nudged halfway), so
+ * deleting them only releases the JS handles: running the C++ destructors
+ * could hit an assertion on the broken state and abort the module, so the
+ * memory is leaked instead.
+ */
+function createFailures(ownership) {
+  const failed = new WeakMap(); // router -> LibavoidError
+  let live = 0; // failed routers not deleted yet; 0 is the fast path
+  return {
+    fail(router, error) {
+      if (!failed.has(router)) live++;
+      failed.set(router, error);
+    },
+    /** Forgets a failed router when it is deleted, to restore the fast path. */
+    release(router) {
+      if (failed.delete(router)) live--;
+    },
+    /** The error of the failed router that `handle` is or belongs to, if any. */
+    failureOf(handle) {
+      return live === 0 ? undefined : failed.get(ownership.routerOf(handle));
+    },
+    has(handle) {
+      return this.failureOf(handle) !== undefined;
+    },
+  };
+}
+
+/**
+ * Collects errors thrown by connector callbacks during processTransaction. A
+ * JS exception must not unwind through the wasm frames in between: that aborts
+ * the module (ABORT_ON_WASM_EXCEPTIONS), and even without it libavoid's state
+ * would be left halfway. So the callback wrapper catches it, the remaining
+ * callbacks still run, and processTransaction rethrows the first error when
+ * libavoid is done.
+ */
+function createTransactions() {
+  // { failed, error } of the innermost running processTransaction; `failed`
+  // because a callback may throw undefined.
+  let current;
+  return {
+    run(fn) {
+      const outer = current;
+      const transaction = (current = { error: undefined, failed: false });
+      try {
+        return { result: fn(), transaction };
+      } finally {
+        current = outer;
+      }
+    },
+    callbackFailed(error) {
+      if (current) {
+        if (!current.failed) Object.assign(current, { failed: true, error });
+      } else {
+        // libavoid calls callbacks only from processTransaction. If one ever
+        // runs outside it, report the error: throwing would unwind through
+        // wasm, and an uncaught exception would end a Node process.
+        reportCallbackError(error);
+      }
+    },
+  };
+}
+
+function reportCallbackError(error) {
+  if (typeof globalThis.reportError === "function") globalThis.reportError(error);
+  else console.error("libavoid-js: a connector callback threw outside processTransaction:", error);
 }
 
 // ---------------------------------------------------------------------------
@@ -233,12 +337,12 @@ function installEnumArgumentChecks(avoid) {
 // ---------------------------------------------------------------------------
 // Router
 
-function installRouter(avoid, ownership) {
+function installRouter(avoid, ownership, failures, transactions) {
   const { Router, ShapeRef, JunctionRef, ConnRef } = avoid;
   const proto = Router.prototype;
   const raw = {
     delete: proto.delete,
-    processTransaction: proto.processTransaction,
+    isDeleted: proto.isDeleted,
     deleteShape: proto.deleteShape,
     deleteJunction: proto.deleteJunction,
     deleteConnector: proto.deleteConnector,
@@ -258,6 +362,15 @@ function installRouter(avoid, ownership) {
     pending.add(handle);
     return handle;
   };
+  const requireNotPending = (router, handle, name, context) => {
+    if (pendingAdds.get(router)?.has(handle)) {
+      throw new Error(
+        `${context}: the ${name} was added in the current transaction; ` +
+          "call processTransaction() before deleting it",
+      );
+    }
+  };
+
   // libavoid asserts that moving a shape keeps its number of points
   // (Obstacle::setNewPoly). The count is fixed at creation, so track it here.
   const pointCounts = new WeakMap(); // shape -> number of points
@@ -271,20 +384,22 @@ function installRouter(avoid, ownership) {
     }
   };
 
-  const requireNotPending = (router, handle, name, context) => {
-    if (pendingAdds.get(router)?.has(handle)) {
-      throw new Error(
-        `${context}: the ${name} was added in the current transaction; ` +
-          "call processTransaction() before deleting it",
-      );
-    }
-  };
-
   Object.assign(proto, {
     processTransaction() {
-      const changed = raw.processTransaction.call(this);
+      const { result, transaction } = transactions.run(() => this._processTransaction());
       pendingAdds.delete(this);
-      return changed;
+      if (result < 0) {
+        // A callback error from the same transaction is kept as the cause.
+        const error = new LibavoidError(
+          `Router.processTransaction: libavoid failed: ${avoid._takeError()}` +
+            (transaction.failed ? " (a connector callback had thrown before, see cause)" : ""),
+          transaction.failed ? { cause: transaction.error } : undefined,
+        );
+        failures.fail(this, error);
+        throw error;
+      }
+      if (transaction.failed) throw transaction.error;
+      return result === 1;
     },
 
     addShape(shape, options) {
@@ -364,15 +479,30 @@ function installRouter(avoid, ownership) {
   });
 
   // Deleting the router frees everything it owns, so mark all of it removed.
+  // A failed router is released on the JS side only (see createFailures): its
+  // C++ object stays, so a second delete() must throw instead of destroying it.
   function deleteRouter() {
-    if (!this.isDeleted()) {
+    if (ownership.isRemoved(this) && !raw.isDeleted.call(this)) {
+      throw new Error("Router.delete: the object was already deleted");
+    }
+    if (failures.has(this)) {
+      ownership.remove(this);
+      pendingAdds.delete(this);
+      failures.release(this);
+      return;
+    }
+    if (!raw.isDeleted.call(this)) {
       ownership.remove(this);
       pendingAdds.delete(this);
     }
+    // If already deleted, raw.delete throws embind's error.
     raw.delete.call(this);
   }
   proto.delete = deleteRouter;
   proto[Symbol.dispose] = deleteRouter;
+  proto.isDeleted = function () {
+    return ownership.isRemoved(this) || raw.isDeleted.call(this);
+  };
 }
 
 /**
@@ -410,7 +540,7 @@ function connEndOf(avoid, ownership, router, end, name, context) {
 // ---------------------------------------------------------------------------
 // Obstacles: ShapeRef and JunctionRef
 
-function installObstacles(avoid, ownership) {
+function installObstacles(avoid, ownership, failures) {
   const { Obstacle, ShapeRef, JunctionRef } = avoid;
 
   Object.assign(Obstacle.prototype, {
@@ -462,16 +592,24 @@ function installObstacles(avoid, ownership) {
     },
   });
 
-  installRouterOwnedDelete(ShapeRef, "deleteShape", ownership);
-  installRouterOwnedDelete(JunctionRef, "deleteJunction", ownership);
+  installRouterOwnedDelete(ShapeRef, "deleteShape", ownership, failures);
+  installRouterOwnedDelete(JunctionRef, "deleteJunction", ownership, failures);
 }
 
-/** `.delete()` / `Symbol.dispose` remove the object through its router. */
-function installRouterOwnedDelete(Cls, routerMethod, ownership) {
+/**
+ * `.delete()` / `Symbol.dispose` remove the object through its router. In a
+ * failed router they only mark it deleted (see createFailures), so that
+ * `using` declarations still work.
+ */
+function installRouterOwnedDelete(Cls, routerMethod, ownership, failures) {
   const className = Cls.name;
   function remove() {
     if (ownership.isRemoved(this)) {
       throw new Error(`${className}.delete: the object was already deleted`);
+    }
+    if (failures.has(this)) {
+      ownership.remove(this);
+      return;
     }
     ownership.ownerOf(this)[routerMethod](this);
   }
@@ -488,7 +626,7 @@ function installRouterOwnedDelete(Cls, routerMethod, ownership) {
 // ---------------------------------------------------------------------------
 // Connectors
 
-function installConnRef(avoid, ownership) {
+function installConnRef(avoid, ownership, failures, transactions) {
   const { ConnRef } = avoid;
   const context = (method) => `ConnRef.${method}`;
 
@@ -534,18 +672,25 @@ function installConnRef(avoid, ownership) {
         throw new TypeError(`${context("setCallback")}: callback must be a function, got ${describeValue(callback)}`);
       }
       // C++ calls back without arguments; pass this handle, so the callback
-      // gets the same object the user holds (no new handle per call).
-      this._setCallback(() => callback(this));
+      // gets the same object the user holds (no new handle per call). An
+      // error must not unwind through wasm (see createTransactions).
+      this._setCallback(() => {
+        try {
+          callback(this);
+        } catch (error) {
+          transactions.callbackFailed(error);
+        }
+      });
     },
   });
 
-  installRouterOwnedDelete(ConnRef, "deleteConnector", ownership);
+  installRouterOwnedDelete(ConnRef, "deleteConnector", ownership, failures);
 }
 
 // ---------------------------------------------------------------------------
 // Connection pins
 
-function installPin(avoid, ownership) {
+function installPin(avoid, ownership, failures) {
   const { ShapeConnectionPin } = avoid;
   const proto = ShapeConnectionPin.prototype;
   const rawDelete = proto.delete;
@@ -554,11 +699,12 @@ function installPin(avoid, ownership) {
 
   // The pin's destructor detaches it from its parent and from connector ends,
   // so deleting it directly is correct (and immediate, not transactional).
+  // In a failed router the destructor is not run (see createFailures).
   function deletePin() {
     if (ownership.isRemoved(this)) {
       throw new Error("ShapeConnectionPin.delete: the object was already deleted");
     }
-    rawDelete.call(this);
+    if (!failures.has(this)) rawDelete.call(this);
     ownership.remove(this);
   }
 

@@ -92,13 +92,10 @@ describe("AvoidLib", () => {
 
   test("load(module) rejects, and does not hang, if the module does not fit", async ({ wasmModule }) => {
     // A valid module whose imports are not those of libavoid.wasm: it imports
-    // a global `env.zz`, which the glue does not provide.
-    const otherModule = await WebAssembly.compile(new Uint8Array([
-      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
-      0x02, 0x0b, 0x01, // import section, 11 bytes, 1 import
-      0x03, 0x65, 0x6e, 0x76, 0x02, 0x7a, 0x7a, // "env" "zz"
-      0x03, 0x7f, 0x00, // global, i32, immutable
-    ]));
+    // a global the glue does not provide, from the import module libavoid.wasm
+    // uses (the release build minifies its name, so it is read, not hard-coded).
+    const importModule = WebAssembly.Module.imports(wasmModule)[0].module;
+    const otherModule = await WebAssembly.compile(wasmImportingGlobal(importModule, "not_provided"));
     const AvoidLib = await freshAvoidLib();
     await expect(AvoidLib.load(otherModule)).rejects.toThrow(WebAssembly.LinkError);
     expect(AvoidLib.avoidLib).toBeUndefined();
@@ -128,4 +125,16 @@ function expectRoutes(AvoidLib) {
   const router = new Avoid.Router(Avoid.RouterFlag.PolyLineRouting);
   expect(router.addShape({ x: 0, y: 0, width: 2, height: 4 }).position()).toEqual(new Avoid.Point(1, 2));
   router.delete();
+}
+
+// The bytes of a wasm module with a single import: an immutable i32 global
+// `module.name` (ASCII names shorter than 128 bytes).
+function wasmImportingGlobal(module, name) {
+  const str = (s) => [s.length, ...new TextEncoder().encode(s)];
+  const entry = [...str(module), ...str(name), 0x03, 0x7f, 0x00]; // global, i32, immutable
+  const section = [0x01, ...entry]; // 1 import
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
+    0x02, section.length, ...section, // import section
+  ]);
 }

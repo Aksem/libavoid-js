@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import subprocess
 from pathlib import Path
 from shutil import rmtree, copyfile
 from typing import Literal
@@ -26,7 +27,22 @@ SOURCE_FILES = [
   'graph',
   'router'
 ]
-ADAPTAGRAMS_VERSION = "1.0.9"
+ADAPTAGRAMS_VERSION = "2.0.0"
+
+
+def check_adaptagrams_version(sources_path: Path) -> None:
+  # An existing checkout is reused, so after a bump of ADAPTAGRAMS_VERSION the
+  # old sources would be built without a word. Not switched automatically: the
+  # checkout may hold local changes.
+  expected = f'v{ADAPTAGRAMS_VERSION}'
+  result = subprocess.run(['git', '-C', str(sources_path), 'describe', '--tags', '--exact-match'],
+                          capture_output=True, text=True)
+  found = result.stdout.strip() or 'not a tagged commit'
+  if found != expected:
+    raise SystemExit(
+      f'{sources_path.resolve()} is at {found}, expected {expected}. Check out the tag there '
+      f'(git -C {sources_path.resolve()} fetch origin tag {expected} && '
+      f'git -C {sources_path.resolve()} checkout {expected}) or delete the directory.')
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -68,8 +84,11 @@ def compile(generated_sources_dir, dist_dir_name, debug=False, environment: Lite
     #  -s DISABLE_EXCEPTION_CATCHING=0
     args += ' -gsource-map --source-map-base http://localhost:8080/ -s RUNTIME_LOGGING=1 -s ASSERTIONS=1'
   else:
-    # closure minifies the glue; keep it release-only so debug glue stays readable
-    args += '-O3 -s ASSERTIONS=1 -flto --closure 1'  # -s DISABLE_EXCEPTION_CATCHING=0
+    # closure minifies the glue; keep it release-only so debug glue stays readable.
+    # No ASSERTIONS in release: they imply EXCEPTION_STACK_TRACES (which can't be
+    # turned off while ASSERTIONS are on), and then every C++ throw goes through JS
+    # and captures a JS stack trace, which affects performance and build size.
+    args += '-O3 -flto --closure 1'
 
   libavoid_js_dir_path = Path(__file__).parent.parent.resolve()
   # list of parameters: https://emsettings.surma.technology/
@@ -96,7 +115,6 @@ def compile(generated_sources_dir, dist_dir_name, debug=False, environment: Lite
     -s EXIT_RUNTIME=1 \
     -s ALLOW_MEMORY_GROWTH=1 \
     -s ALLOW_TABLE_GROWTH=1 \
-    -s EXCEPTION_STACK_TRACES \
     -s DYNAMIC_EXECUTION=0 \
     -s EMBIND_AOT \
     -Ibuild/adaptagrams/cola/ \
@@ -175,6 +193,7 @@ def main():
   adaptagrams_sources_path = Path('./adaptagrams')
   if adaptagrams_sources_path.exists() != True or adaptagrams_sources_path.is_dir() != True:
     execute_command(f'git clone https://github.com/Aksem/adaptagrams.git -b v{ADAPTAGRAMS_VERSION}', logger)
+  check_adaptagrams_version(adaptagrams_sources_path)
 
   if options.sanitizer:
     logger.info('Build sanitizer version')
