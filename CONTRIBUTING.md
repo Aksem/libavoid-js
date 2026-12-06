@@ -17,6 +17,8 @@ suggest a feature or ask a question in [GitHub Issues](https://github.com/Aksem/
 
     It will generate both release and debug versions of the library.
 
+    The build checks that `build/adaptagrams` is at the release tag in `ADAPTAGRAMS_VERSION`. To build another commit on purpose (e.g. trying a libavoid fix), set `LIBAVOID_ALLOW_UNTAGGED=1` or run `python tools/generate.py --allow-untagged-adaptagrams`. Don't commit the `dist/` built that way.
+
 2. If you want only to rebuild JS package without regenerating bindings, you can use the following command: `npm run build`
 
 3. `npm test` runs the tests in Node and Chromium. They run against `dist`, so they rebuild it first. How to write tests: [docs/dev/testing.md](docs/dev/testing.md).
