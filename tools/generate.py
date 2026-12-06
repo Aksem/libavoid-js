@@ -30,19 +30,32 @@ SOURCE_FILES = [
 ADAPTAGRAMS_VERSION = "2.0.0"
 
 
-def check_adaptagrams_version(sources_path: Path) -> None:
+def check_adaptagrams_version(sources_path: Path, allow_untagged: bool = False) -> None:
   # An existing checkout is reused, so after a bump of ADAPTAGRAMS_VERSION the
   # old sources would be built without a word. Not switched automatically: the
   # checkout may hold local changes.
   expected = f'v{ADAPTAGRAMS_VERSION}'
   result = subprocess.run(['git', '-C', str(sources_path), 'describe', '--tags', '--exact-match'],
                           capture_output=True, text=True)
-  found = result.stdout.strip() or 'not a tagged commit'
-  if found != expected:
-    raise SystemExit(
-      f'{sources_path.resolve()} is at {found}, expected {expected}. Check out the tag there '
-      f'(git -C {sources_path.resolve()} fetch origin tag {expected} && '
-      f'git -C {sources_path.resolve()} checkout {expected}) or delete the directory.')
+  found = result.stdout.strip()
+  if found == expected:
+    return
+  if allow_untagged:
+    # Log what is built, since the tag no longer tells.
+    described = subprocess.run(['git', '-C', str(sources_path), 'describe', '--tags', '--always', '--dirty'],
+                               capture_output=True, text=True)
+    if described.returncode != 0:
+      raise SystemExit(f'{sources_path.resolve()} is not a git checkout: {described.stderr.strip()}')
+    logging.getLogger().warning(
+      f'Building adaptagrams at {described.stdout.strip()}, not the release {expected}. '
+      f'Do not commit the resulting dist/.')
+    return
+  raise SystemExit(
+    f'{sources_path.resolve()} is at {found or "not a tagged commit"}, expected {expected}. Check out the tag there '
+    f'(git -C {sources_path.resolve()} fetch origin tag {expected} && '
+    f'git -C {sources_path.resolve()} checkout {expected}) or delete the directory. '
+    f'To build another commit on purpose (CI, testing a libavoid fix) pass '
+    f'--allow-untagged-adaptagrams or set LIBAVOID_ALLOW_UNTAGGED=1.')
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -180,6 +193,10 @@ def main():
   parser = argparse.ArgumentParser(description='Build the libavoid-js wasm modules.')
   parser.add_argument('--sanitizer', action='store_true',
                       help='only build the AddressSanitizer variant into build/dist_sanitizer (for npm run leakcheck)')
+  parser.add_argument('--allow-untagged-adaptagrams', action='store_true',
+                      default=os.environ.get('LIBAVOID_ALLOW_UNTAGGED') == '1',
+                      help='build the adaptagrams checkout at any commit, not only the release tag '
+                           '(also LIBAVOID_ALLOW_UNTAGGED=1). For CI and testing; do not commit the resulting dist/')
   options = parser.parse_args()
 
   # build directory
@@ -193,7 +210,7 @@ def main():
   adaptagrams_sources_path = Path('./adaptagrams')
   if adaptagrams_sources_path.exists() != True or adaptagrams_sources_path.is_dir() != True:
     execute_command(f'git clone https://github.com/Aksem/adaptagrams.git -b v{ADAPTAGRAMS_VERSION}', logger)
-  check_adaptagrams_version(adaptagrams_sources_path)
+  check_adaptagrams_version(adaptagrams_sources_path, options.allow_untagged_adaptagrams)
 
   if options.sanitizer:
     logger.info('Build sanitizer version')
